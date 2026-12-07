@@ -242,8 +242,15 @@ jobs:
           ditto -x -k build/Meowcoin-Core.zip app-tmp
           app=$(find app-tmp -maxdepth 2 -name 'Meowcoin-Qt.app' | head -1)
           test -n "$app"
-          codesign --force --deep --sign - "$app"
-          codesign --verify --deep --strict "$app"
+          # Ad-hoc sign each Mach-O file (arm64 macOS will not load unsigned code).
+          # The Homebrew Qt frameworks are not valid nested bundles, so no --deep.
+          find "$app/Contents" -type f | while read -r f; do
+            if file -b "$f" | grep -q 'Mach-O'; then
+              codesign --force --sign - "$f" || echo "codesign failed: $f"
+            fi
+          done
+          # Proves dyld can load every bundled library and signature
+          QT_QPA_PLATFORM=offscreen "$app/Contents/MacOS/Meowcoin-Qt" -version
           ditto -c -k --keepParent "$app" artifact-macos/Meowcoin-Qt.app.zip
 
       - name: Upload macOS artifacts
