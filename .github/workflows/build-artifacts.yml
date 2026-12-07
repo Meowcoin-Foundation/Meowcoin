@@ -7,6 +7,11 @@ on:
       - Meow_v30.2.0
   pull_request:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Commit or tag to build (default: the branch the workflow runs on)'
+        required: false
+        default: ''
 
 concurrency:
   group: build-${{ github.event_name != 'pull_request' && github.run_id || github.ref }}
@@ -28,6 +33,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Install dependencies
         run: |
@@ -94,6 +101,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Configure Developer Command Prompt for MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -149,6 +158,21 @@ jobs:
           if (Test-Path $dllDir) {
             Copy-Item "$dllDir/*.dll" artifact-win/ -ErrorAction SilentlyContinue
           }
+          # Qt plugins: meowcoin-qt cannot open a window without platforms/qwindows.dll
+          $qwin = Get-ChildItem build/vcpkg_installed/x64-windows -Recurse -Filter qwindows.dll |
+            Where-Object { $_.FullName -notmatch '[\\/]debug[\\/]' } | Select-Object -First 1
+          if (-not $qwin) { throw "qwindows.dll not found under vcpkg_installed" }
+          $pluginDir = $qwin.Directory.Parent.FullName
+          foreach ($sub in 'platforms', 'styles', 'imageformats') {
+            if (Test-Path "$pluginDir/$sub") {
+              Copy-Item -Recurse "$pluginDir/$sub" artifact-win/
+            }
+          }
+          # License texts of the vcpkg libraries shipped next to the binaries
+          New-Item -ItemType Directory -Force -Path artifact-win/licenses | Out-Null
+          Get-ChildItem build/vcpkg_installed/x64-windows/share -Directory |
+            Where-Object { $_.Name -notmatch '^(boost-|vcpkg-)' -and (Test-Path "$($_.FullName)/copyright") } |
+            ForEach-Object { Copy-Item "$($_.FullName)/copyright" "artifact-win/licenses/$($_.Name).txt" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -162,12 +186,14 @@ jobs:
   # ─────────────────────────────────────────────
   build-macos:
     name: 'macOS ARM64 (Clang)'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Install Homebrew packages
         env:
@@ -214,9 +240,90 @@ jobs:
             cp "build/bin/${bin}" artifact-macos/ 2>/dev/null || true
           done
 
+      - name: Package Meowcoin-Qt.app
+        run: |
+          # macdeployqtplus copies the Qt plugins only when QTDIR is set
+          for p in "$(brew --prefix qtbase 2>/dev/null)" "$(brew --prefix qt@6)"; do
+            if [ -d "$p/share/qt/plugins/platforms" ]; then export QTDIR="$p"; break; fi
+          done
+          test -n "${QTDIR:-}"
+          cmake --build build --target deploy
+          rm -rf app-tmp && mkdir app-tmp
+          ditto -x -k build/Meowcoin-Core.zip app-tmp
+          app=$(find app-tmp -maxdepth 2 -name 'Meowcoin-Qt.app' | head -1)
+          test -n "$app"
+          # Ad-hoc sign each Mach-O file (arm64 macOS will not load unsigned code).
+          # The Homebrew Qt frameworks are not valid nested bundles, so no --deep.
+          find "$app/Contents" -type f | while read -r f; do
+            if file -b "$f" | grep -q 'Mach-O'; then
+              codesign --force --sign - "$f" || echo "codesign failed: $f"
+            fi
+          done
+          # Proves dyld can load every bundled library and signature
+          test -f "$app/Contents/PlugIns/platforms/libqcocoa.dylib"
+          gtimeout 60 "$app/Contents/MacOS/Meowcoin-Qt" -version
+          ditto -c -k --keepParent "$app" artifact-macos/Meowcoin-Qt.app.zip
+          # License files of the Homebrew libraries copied into the app
+          (cd "$QTDIR" && pwd -P) > kegs.txt
+          for lib in "$app"/Contents/Frameworks/*.dylib; do
+            src=$(ls "$(brew --prefix)"/opt/*/lib/"$(basename "$lib")" 2>/dev/null | head -1 || true)
+            if [ -n "$src" ]; then (cd "$(dirname "$src")/.." && pwd -P) >> kegs.txt; else echo "no keg found for $(basename "$lib")"; fi
+          done
+          sort -u kegs.txt | while read -r keg; do
+            dest="artifact-macos/licenses/$(basename "$(dirname "$keg")")"
+            mkdir -p "$dest"
+            find "$keg" -maxdepth 1 \( -iname 'LICEN*' -o -iname 'COPYING*' -o -iname 'COPYRIGHT*' -o -iname 'NOTICE*' \) -exec cp -R {} "$dest/" \;
+          done
+          ls artifact-macos/licenses
+
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: meowcoin-macos-arm64
           path: artifact-macos/
           retention-days: 30
+
+  # ─────────────────────────────────────────────
+  # macOS ARM64 — packaged app on a runner without Homebrew Qt
+  # ─────────────────────────────────────────────
+  smoke-macos:
+    name: 'macOS ARM64 packaged GUI launch'
+    needs: build-macos
+    runs-on: macos-15
+    timeout-minutes: 15
+
+    steps:
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: meowcoin-macos-arm64
+          path: artifact-macos
+
+      - name: Launch the packaged app on regtest
+        run: |
+          ls -d "$(brew --prefix)"/opt/qt* 2>/dev/null || echo "no Homebrew Qt on this runner"
+          ditto -x -k artifact-macos/Meowcoin-Qt.app.zip pkg
+          qt="$PWD/pkg/Meowcoin-Qt.app/Contents/MacOS/Meowcoin-Qt"
+          "$qt" -version > version.txt
+          head -1 version.txt
+          datadir="$RUNNER_TEMP/smoke-regtest"; mkdir -p "$datadir"
+          DYLD_PRINT_LIBRARIES=1 "$qt" -regtest -server=1 -listen=0 -rpcport=18999 -rpcbind=127.0.0.1 -rpcallowip=127.0.0.1 -datadir="$datadir" 2> "$RUNNER_TEMP/dyld.log" &
+          pid=$!
+          rpc() { curl -s --user "$(cat "$datadir/regtest/.cookie")" --data-binary "{\"jsonrpc\":\"1.0\",\"id\":\"smoke\",\"method\":\"$1\",\"params\":${2:-[]}}" "http://127.0.0.1:18999/${3:-}"; }
+          field() { python3 -c 'import json,sys; r=json.load(sys.stdin); sys.exit(str(r["error"])) if r.get("error") else print(r["result"][sys.argv[1]] if len(sys.argv) > 1 else r["result"])' "$@"; }
+          for i in $(seq 1 60); do
+            sleep 2
+            if [ -f "$datadir/regtest/.cookie" ] && [ "$(rpc getblockchaininfo | field chain 2>/dev/null)" = regtest ]; then break; fi
+          done
+          test "$(rpc getblockchaininfo | field chain)" = regtest
+          test "$(rpc createwallet '["smoke"]' | field name)" = smoke
+          addr=$(rpc getnewaddress '["", "pq"]' wallet/smoke | field)
+          echo "ML-DSA-44 address: $addr"
+          test "$(rpc getaddressinfo "[\"$addr\"]" wallet/smoke | field witness_version)" = 2
+          rpc stop | field
+          for i in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 2; done
+          if kill -0 "$pid" 2>/dev/null; then echo "GUI did not exit"; kill "$pid"; exit 1; fi
+          # Every library must come from the bundle or from macOS itself
+          if grep -E '/opt/homebrew|/usr/local' "$RUNNER_TEMP/dyld.log"; then echo "library loaded from outside the bundle"; exit 1; fi
+          echo "dyld log lines: $(wc -l < "$RUNNER_TEMP/dyld.log")"
+          grep -E 'libqcocoa|libqmacstyle' "$RUNNER_TEMP/dyld.log" || echo "no plugin lines in the dyld log"
