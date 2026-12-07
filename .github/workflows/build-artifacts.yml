@@ -256,7 +256,7 @@ jobs:
           done
           # Proves dyld can load every bundled library and signature
           test -f "$app/Contents/PlugIns/platforms/libqcocoa.dylib"
-          QT_QPA_PLATFORM=minimal "$app/Contents/MacOS/Meowcoin-Qt" -version
+          gtimeout 60 "$app/Contents/MacOS/Meowcoin-Qt" -version
           ditto -c -k --keepParent "$app" artifact-macos/Meowcoin-Qt.app.zip
 
       - name: Upload macOS artifacts
