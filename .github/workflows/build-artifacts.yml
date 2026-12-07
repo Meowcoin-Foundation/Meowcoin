@@ -7,6 +7,11 @@ on:
       - Meow_v30.2.0
   pull_request:
   workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Commit or tag to build (default: the branch the workflow runs on)'
+        required: false
+        default: ''
 
 concurrency:
   group: build-${{ github.event_name != 'pull_request' && github.run_id || github.ref }}
@@ -28,6 +33,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Install dependencies
         run: |
@@ -94,6 +101,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Configure Developer Command Prompt for MSVC
         uses: ilammy/msvc-dev-cmd@v1
@@ -149,6 +158,16 @@ jobs:
           if (Test-Path $dllDir) {
             Copy-Item "$dllDir/*.dll" artifact-win/ -ErrorAction SilentlyContinue
           }
+          # Qt plugins: meowcoin-qt cannot open a window without platforms/qwindows.dll
+          $qwin = Get-ChildItem build/vcpkg_installed/x64-windows -Recurse -Filter qwindows.dll |
+            Where-Object { $_.FullName -notmatch '[\\/]debug[\\/]' } | Select-Object -First 1
+          if (-not $qwin) { throw "qwindows.dll not found under vcpkg_installed" }
+          $pluginDir = $qwin.Directory.Parent.FullName
+          foreach ($sub in 'platforms', 'styles', 'imageformats') {
+            if (Test-Path "$pluginDir/$sub") {
+              Copy-Item -Recurse "$pluginDir/$sub" artifact-win/
+            }
+          }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -162,12 +181,14 @@ jobs:
   # ─────────────────────────────────────────────
   build-macos:
     name: 'macOS ARM64 (Clang)'
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 120
 
     steps:
       - name: Checkout
         uses: actions/checkout@v5
+        with:
+          ref: ${{ inputs.source_ref }}
 
       - name: Install Homebrew packages
         env:
@@ -213,6 +234,17 @@ jobs:
           for bin in meowcoind meowcoin-cli meowcoin-tx meowcoin-util meowcoin-wallet meowcoin-qt meowcoin; do
             cp "build/bin/${bin}" artifact-macos/ 2>/dev/null || true
           done
+
+      - name: Package Meowcoin-Qt.app
+        run: |
+          cmake --build build --target deploy
+          rm -rf app-tmp && mkdir app-tmp
+          ditto -x -k build/Meowcoin-Core.zip app-tmp
+          app=$(find app-tmp -maxdepth 2 -name 'Meowcoin-Qt.app' | head -1)
+          test -n "$app"
+          codesign --force --deep --sign - "$app"
+          codesign --verify --deep --strict "$app"
+          ditto -c -k --keepParent "$app" artifact-macos/Meowcoin-Qt.app.zip
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
