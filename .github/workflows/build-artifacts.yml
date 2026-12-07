@@ -237,6 +237,11 @@ jobs:
 
       - name: Package Meowcoin-Qt.app
         run: |
+          # macdeployqtplus copies the Qt plugins only when QTDIR is set
+          for p in "$(brew --prefix qtbase 2>/dev/null)" "$(brew --prefix qt@6)"; do
+            if [ -d "$p/share/qt/plugins/platforms" ]; then export QTDIR="$p"; break; fi
+          done
+          test -n "${QTDIR:-}"
           cmake --build build --target deploy
           rm -rf app-tmp && mkdir app-tmp
           ditto -x -k build/Meowcoin-Core.zip app-tmp
@@ -250,7 +255,8 @@ jobs:
             fi
           done
           # Proves dyld can load every bundled library and signature
-          QT_QPA_PLATFORM=offscreen "$app/Contents/MacOS/Meowcoin-Qt" -version
+          test -f "$app/Contents/PlugIns/platforms/libqcocoa.dylib"
+          QT_QPA_PLATFORM=minimal "$app/Contents/MacOS/Meowcoin-Qt" -version
           ditto -c -k --keepParent "$app" artifact-macos/Meowcoin-Qt.app.zip
 
       - name: Upload macOS artifacts
